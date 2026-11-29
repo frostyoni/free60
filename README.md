@@ -167,6 +167,17 @@ one. A brownout looks exactly like a firmware bug.
 - It has no battery and no soft power switch, so **unplugging is the only hard
   reset** and the only way to fully discharge it.
 
+The capture loop is the other half of the heat story. When the camera cannot be
+opened it used to retry every 2 s, forever: on this unit that produced **6,130
+retries over 3.5 days** with the camera claimed and powered the whole time —
+warm to the touch, never a frame, and in the end it stopped enumerating at all
+(descriptors timed out, then it fell back to full-speed). It now backs off
+(2 s → 60 s) and **gives up after 30 consecutive failures**, exiting so the
+service manager decides what to do. If you supervise it, keep the limits sane
+(`Restart=on-failure`, `StartLimitBurst=`/`StartLimitIntervalSec=`) — otherwise
+the restart loop simply becomes the new retry loop. A camera that fails to open
+is not going to fix itself, and it should not be kept warm trying.
+
 ## Quick start
 
 ```bash
@@ -218,6 +229,46 @@ proxy — which matters, because a tailnet certificate would only help tailnet
 devices. Pass `--cert`/`--key` to use a real one instead.
 
 Drag to look around, scroll/pinch to zoom, double-click to reset. The "flat
+
+#### Flat view (server-side, on the GPU)
+
+The box can reproject a live frame itself, without a browser doing the maths —
+useful for snapshots, for headless use, and for checking what the camera sees
+from a script:
+
+| URL | Returns |
+|---|---|
+| `/flat.png` | perspective view as PNG, written by the tool (~10 ms, preferred) |
+| `/flat.jpg` | same, re-encoded to JPEG with ffmpeg (~1.2 s more on this box) |
+| `/api/flat-status` | JSON: tool path, whether EGL/GLES is usable, renderer, last error |
+
+All parameters are clamped server-side:
+
+| param | meaning | range | default |
+|---|---|---|---|
+| `yaw` | look direction; 0 is the centre of the equirect | wrapped to ±180 | `0` |
+| `pitch` | up/down | ±89 | `0` |
+| `fov` | field of view across the **wider** axis | 20–150 | `90` |
+| `w`, `h` | output pixels; if `w*h` exceeds 2.5 MP, `h` is reduced to fit | 160–1920, 90–1080 | `1280`, `640` |
+
+`yaw +90` looks at `u=0.75` of the source image, which makes the projection
+checkable numerically as well as by eye. Rendering happens **only when asked**
+(one at a time; a second caller gets `503 busy`), and decode + project + encode
+runs on the Mali GPU through EGL. The camera's access units are decoded
+directly, so this works in `webcodecs` mode where `/frame.jpg` (which needs the
+MJPEG path) has nothing to offer.
+
+It needs `equirect2flat` installed (default `/usr/local/bin/equirect2flat`,
+override with `FLAT_TOOL`). Without it the endpoint returns `503` and nothing
+else on the page is affected.
+
+If the GPU did not bind at boot — a known failure on this SoC:
+`panfrost 1800000.gpu: deferred probe timeout ... probe failed with error -110`
+— the answer is `503 ... no usable EGL/GLES device`. Recover with
+`sudo modprobe -r panfrost && sudo modprobe panfrost`; `/dev/dri/card1` and
+`renderD128` appearing is the proof it worked. Do that at boot if your board
+shows the same deferred probe, otherwise every GPU feature silently falls back
+to nothing.
 panorama" tab shows the raw 2:1 equirectangular frame.
 
 It stops streaming when nobody is watching (`--idle-timeout`, default 60 s) and
