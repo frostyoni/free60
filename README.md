@@ -321,6 +321,9 @@ panorama. `--raw` leaves it unprojected.
 
 ### Home Assistant and small clients
 
+The examples below use port `8901`, which is the server's default — substitute
+whatever you passed to `--port` if you changed it.
+
 The GPU flat view is the friendliest thing to point a small client at: it works
 in every mode (it decodes the camera's own access units), it returns one
 image, and there is no transcode to keep alive. It is **on demand and
