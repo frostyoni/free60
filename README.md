@@ -238,7 +238,7 @@ from a script:
 
 | URL | Returns |
 |---|---|
-| `/flat.png` | perspective view as PNG, written by the tool (~10 ms, preferred) |
+| `/flat.png` | perspective view as PNG, written by the tool (~10 ms on the box used here, preferred) |
 | `/flat.jpg` | same, re-encoded to JPEG with ffmpeg (~1.2 s more on this box) |
 | `/api/flat-status` | JSON: tool path, whether EGL/GLES is usable, renderer, last error |
 
@@ -254,21 +254,26 @@ All parameters are clamped server-side:
 `yaw +90` looks at `u=0.75` of the source image, which makes the projection
 checkable numerically as well as by eye. Rendering happens **only when asked**
 (one at a time; a second caller gets `503 busy`), and decode + project + encode
-runs on the Mali GPU through EGL. The camera's access units are decoded
+runs on the GPU through EGL — Mali on the TV box this was built against,
+but nothing in the path is board-specific. The camera's access units are decoded
 directly, so this works in `webcodecs` mode where `/frame.jpg` (which needs the
 MJPEG path) has nothing to offer.
 
 It needs `equirect2flat` installed (default `/usr/local/bin/equirect2flat`,
-override with `FLAT_TOOL`). Without it the endpoint returns `503` and nothing
-else on the page is affected.
+override with `FLAT_TOOL`). Any Linux with EGL/GLES will do — a desktop or
+laptop GPU needs nothing special, and the tool takes a surfaceless context, so
+no display, X server or desktop session is involved. Without the tool, or
+without a usable GPU, the endpoint returns `503` and nothing else on the page is
+affected.
 
-If the GPU did not bind at boot — a known failure on this SoC:
-`panfrost 1800000.gpu: deferred probe timeout ... probe failed with error -110`
-— the answer is `503 ... no usable EGL/GLES device`. Recover with
-`sudo modprobe -r panfrost && sudo modprobe panfrost`; `/dev/dri/card1` and
-`renderD128` appearing is the proof it worked. Do that at boot if your board
-shows the same deferred probe, otherwise every GPU feature silently falls back
-to nothing.
+One board-specific quirk, in case your hardware shares it: on the TV box this
+was developed against, panfrost sometimes never binds at boot
+(`panfrost 1800000.gpu: deferred probe timeout ... probe failed with error
+-110`). Every GPU path then quietly disappears and the endpoint answers
+`503 ... no usable EGL/GLES device`. Reload the module to recover —
+`sudo modprobe -r panfrost && sudo modprobe panfrost`, with `card1` and
+`renderD128` appearing as the proof — and do it at boot if your board shows the
+same deferred probe. On a PC, ignore this paragraph.
 panorama" tab shows the raw 2:1 equirectangular frame.
 
 It stops streaming when nobody is watching (`--idle-timeout`, default 60 s) and
