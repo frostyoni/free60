@@ -36,6 +36,7 @@ import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import madv
@@ -475,6 +476,227 @@ class Capture:
 
 
 # =======================================================================
+# flat view: reproject the equirect frame to a perspective view on the GPU
+# =======================================================================
+# equirect2flat renders one perspective view of an equirectangular frame in a
+# GLES fragment shader on the Mali GPU (EGL surfaceless).  This block only
+# feeds it: it borrows a frame from the capture path below, hands the equirect
+# PNG to the GPU tool and returns whatever comes back.  If the tool, the GPU or
+# ffmpeg is missing, every request fails with a plain-text 503 and nothing else
+# in the server changes.
+FLAT_TOOL = os.environ.get("FLAT_TOOL", "/usr/local/bin/equirect2flat")
+FLAT_LOCK = threading.Lock()
+FLAT_FRAME_TTL = 3.0        # reuse a decoded equirect frame for this long
+_flat_frame = {"png": None, "t": 0.0, "src": ""}
+_flat_status = {"t": 0.0, "body": None}
+
+
+class FlatError(RuntimeError):
+    pass
+
+
+def _h264_keyframe(au):
+    """True if this access unit carries an SPS or an IDR (a decodable start)."""
+    i = au.find(b"\x00\x00\x01")
+    while i >= 0 and i + 3 < len(au):
+        if (au[i + 3] & 0x1F) in (5, 7):
+            return True
+        i = au.find(b"\x00\x00\x01", i + 3)
+    return False
+
+
+def _ffmpeg_still(buf, infmt, timeout=15):
+    """Decode exactly one frame from an encoded buffer, return it as PNG."""
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        raise FlatError("flat view: ffmpeg is not installed (needed to decode "
+                        "one frame from the camera)")
+    cmd = [exe, "-hide_banner", "-loglevel", "error", "-f", infmt, "-i", "pipe:0",
+           "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"]
+    try:
+        p = subprocess.run(cmd, input=buf, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise FlatError("flat view: ffmpeg timed out decoding the frame")
+    if p.returncode != 0 or not p.stdout.startswith(b"\x89PNG"):
+        tail = [l for l in (p.stderr or b"").decode("utf-8", "replace").splitlines() if l.strip()]
+        raise FlatError("flat view: cannot decode the camera frame"
+                        + (": " + tail[-1].strip() if tail else ""))
+    return p.stdout
+
+
+def _aus_to_still(cap, deadline):
+    """Collect access units from an IDR onwards -- the same units the WebCodecs
+    clients subscribe to, so this never competes with the camera for USB."""
+    q = cap.subscribe("au")
+    buf = bytearray()
+    started = False
+    n = 0
+    try:
+        while time.time() < deadline:
+            try:
+                au = q.popleft()
+            except IndexError:
+                time.sleep(0.02)
+                continue
+            if not started:
+                if not _h264_keyframe(au):
+                    continue
+                started = True
+            buf += au
+            n += 1
+            if n >= 5 or len(buf) > 8 * 1024 * 1024:
+                break
+    finally:
+        cap.unsubscribe(q, "au")
+    return bytes(buf) if started and n else None
+
+
+def _frags_to_still(cap, deadline):
+    """Fallback for --mode fmp4, where access units are not republished."""
+    init = bytes(cap.mp4_init or b"")
+    if not init:
+        return None
+    q = cap.subscribe("frag")
+    buf = bytearray()
+    try:
+        while time.time() < deadline:
+            try:
+                buf += q.popleft()
+            except IndexError:
+                time.sleep(0.02)
+                continue
+            if len(buf) < 4096:
+                continue
+            try:
+                return _ffmpeg_still(init + bytes(buf), "mp4", timeout=8)
+            except FlatError:
+                continue
+    finally:
+        cap.unsubscribe(q, "frag")
+    return None
+
+
+def grab_equirect_png(cap, timeout=8.0):
+    """One equirect frame as PNG bytes.  Returns (png, source-label)."""
+    now = time.time()
+    if _flat_frame["png"] and (now - _flat_frame["t"]) < FLAT_FRAME_TTL:
+        return _flat_frame["png"], _flat_frame["src"] + "+cached"
+
+    cap.last_request = time.time()      # keep the camera from going idle
+    deadline = now + timeout
+    png = None
+    src = "au"
+
+    # 1. --mode mjpeg: the capture thread is already holding a JPEG per frame
+    if cap.mode == "mjpeg" and cap.latest:
+        png = _ffmpeg_still(cap.latest, "jpeg_pipe", timeout=8)
+        src = "mjpeg"
+
+    # 2. --mode auto/webcodecs: access units are published, wait for an IDR
+    if png is None:
+        aus = _aus_to_still(cap, min(deadline, time.time() + timeout * 0.7))
+        if aus:
+            png = _ffmpeg_still(aus, "h264", timeout=10)
+            src = "au"
+
+    # 3. --mode fmp4: init + fragments
+    if png is None:
+        png = _frags_to_still(cap, deadline)
+        src = "frag"
+
+    if png is None:
+        raise FlatError("flat view: no frame from the camera within %.0fs "
+                        "(streaming=%s)" % (timeout, cap.streaming))
+    _flat_frame.update(png=png, t=time.time(), src=src)
+    return png, src
+
+
+def render_flat(png, yaw, pitch, fov, w, h, jpeg):
+    """Run the GPU reprojection.  Returns (image bytes, elapsed ms)."""
+    if not (os.path.exists(FLAT_TOOL) and os.access(FLAT_TOOL, os.X_OK)):
+        raise FlatError("flat view: %s is not installed" % FLAT_TOOL)
+    cmd = [FLAT_TOOL, "-i", "-", "-o", "-", "-q",
+           "-y", "%.2f" % yaw, "-p", "%.2f" % pitch, "-f", "%.2f" % fov,
+           "-W", str(w), "-H", str(h)]
+    if jpeg:
+        cmd += ["--out-format", "rgb"]
+    else:
+        cmd += ["--out-format", "png", "--png-level", "1"]
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, input=png, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise FlatError("flat view: the GPU renderer timed out")
+    if p.returncode != 0 or not p.stdout:
+        tail = [l for l in (p.stderr or b"").decode("utf-8", "replace").splitlines() if l.strip()]
+        raise FlatError("flat view: GPU renderer failed"
+                        + (": " + tail[-1].strip() if tail else ""))
+    ms = (time.time() - t0) * 1000.0
+    if ms > 2000:
+        # the tool prints its own breakdown on stderr; keep it when a render is
+        # slow, because the usual cause is this unit's CPUQuota/Nice starving it
+        print("[flat] slow render %.0fms: %s" % (ms, (p.stderr or b"").decode(
+            "utf-8", "replace").strip()[-300:]), flush=True)
+    out = p.stdout
+    if jpeg:
+        # raw RGB -> JPEG; cheaper than PNG-encoding and then decoding it again
+        exe = shutil.which("ffmpeg")
+        if not exe:
+            raise FlatError("flat view: ffmpeg is not installed for the jpeg encode")
+        enc = [exe, "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
+               "-pix_fmt", "rgb24", "-s", "%dx%d" % (w, h), "-i", "pipe:0",
+               "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1"]
+        try:
+            e = subprocess.run(enc, input=out, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=20)
+        except subprocess.TimeoutExpired:
+            raise FlatError("flat view: jpeg encode timed out")
+        if e.returncode != 0 or not e.stdout:
+            raise FlatError("flat view: jpeg encode failed")
+        out = e.stdout
+    return out, (time.time() - t0) * 1000.0
+
+
+def flat_status(max_age=30.0):
+    """Is the GPU path usable?  Cached, because it spawns the tool."""
+    now = time.time()
+    if _flat_status["body"] is not None and (now - _flat_status["t"]) < max_age:
+        return _flat_status["body"]
+    body = {"tool": FLAT_TOOL, "ok": False, "backend": None, "renderer": None,
+            "context": None, "hardware": False, "error": None}
+    if not (os.path.exists(FLAT_TOOL) and os.access(FLAT_TOOL, os.X_OK)):
+        body["error"] = "%s is not installed" % FLAT_TOOL
+    elif not shutil.which("ffmpeg"):
+        body["error"] = "ffmpeg is not installed"
+    else:
+        try:
+            p = subprocess.run([FLAT_TOOL, "--info"], stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=20)
+            info = {}
+            for line in (p.stderr or b"").decode("utf-8", "replace").splitlines():
+                if ":" in line and "libEGL" not in line:
+                    k, v = line.split(":", 1)
+                    info[k.strip()] = v.strip()
+            body["backend"] = info.get("backend")
+            body["renderer"] = info.get("gl renderer")
+            body["context"] = info.get("context")
+            body["hardware"] = info.get("hardware") == "yes"
+            body["ok"] = (p.returncode == 0)
+            if p.returncode != 0:
+                tail = [l for l in (p.stderr or b"").decode("utf-8", "replace").splitlines()
+                        if l.strip()]
+                body["error"] = tail[-1].strip() if tail else "GPU probe failed"
+        except subprocess.TimeoutExpired:
+            body["error"] = "GPU probe timed out"
+        except Exception as e:
+            body["error"] = "%s: %s" % (type(e).__name__, e)
+    _flat_status.update(t=now, body=body)
+    return body
+
+
+# =======================================================================
 # HTTP
 # =======================================================================
 PAGE = r"""<!doctype html>
@@ -522,6 +744,8 @@ PAGE = r"""<!doctype html>
  #veil{position:absolute;inset:0;display:none;align-items:center;justify-content:center;
        text-align:center;background:rgba(6,9,13,.86);color:#9fb0c0;
        font:13px/1.7 ui-monospace,monospace;cursor:pointer;z-index:5}
+ #glflatimg{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
+            background:#000;display:none}
  .bar{display:flex;gap:10px;align-items:center;padding:8px 14px;border-top:1px solid #1e2530;
        flex:0 0 auto;flex-wrap:wrap}
  label.s{display:flex;gap:6px;align-items:center;color:var(--dim);font-size:12px}
@@ -564,6 +788,7 @@ PAGE = r"""<!doctype html>
   <canvas id="flatwc" style="display:none;width:100%;height:100%;object-fit:contain;background:#000"></canvas>
   <canvas id="wc" style="display:none"></canvas>
   <video id="vid" muted playsinline></video>
+  <img id="glflatimg" alt="flat view (GPU)">
   <div id="veil"><div>camera asleep &mdash; encoder off<br><span style="opacity:.7">click anywhere to wake</span></div></div>
   <div id="stats">
     <div class="row"><span class="lbl">stream</span><b id="s_mode">-</b></div>
@@ -613,6 +838,10 @@ PAGE = r"""<!doctype html>
   <button id="spin">Auto-rotate</button>
   <button id="reset">Reset view</button>
   <button id="inv">Invert Y</button>
+  <label class="s" title="Flat view rendered on this box's Mali GPU: the camera frame is reprojected from equirectangular to a normal perspective view and returned as a still. Slower than the browser's 360 view (one still per change) but it shows exactly what a rectilinear crop of the equirect looks like."><input type="checkbox" id="glflat"> GPU flat</label>
+  <label class="s" id="gfyawlab" style="display:none">yaw <input id="gfyaw" type="range" min="-180" max="180" value="0" step="1"><b id="gfyawl" style="display:inline-block;min-width:3.4em">0&deg;</b></label>
+  <label class="s" id="gfpitchlab" style="display:none">pitch <input id="gfpitch" type="range" min="-89" max="89" value="0" step="1"><b id="gfpitchl" style="display:inline-block;min-width:3.4em">0&deg;</b></label>
+  <span class="s" id="gfstat" style="display:none;font:11px/1 ui-monospace,monospace"></span>
   <span class="spacer"></span>
   <label class="s">zoom <input id="fov" type="range" min="30" max="120" value="75"></label>
 </div>
@@ -964,7 +1193,7 @@ window.addEventListener('keydown', e=>{
   else if(e.key==='-'){ fovT=Math.min(120,fovT+4); $('fov').value=fovT; }
 });
 canvas.addEventListener('dblclick', ()=>{ yaw=Math.PI; pitch=0; velYaw=0; velPitch=0; fovT=75; $('fov').value=75; });
-$('fov').oninput = e => { fovT = +e.target.value; };
+$('fov').oninput = e => { fovT = +e.target.value; if(typeof gfQueue==='function') gfQueue(); };
 
 // pinch zoom
 canvas.addEventListener('touchmove', e=>{
@@ -1225,6 +1454,53 @@ function draw(now){
 }
 requestAnimationFrame(draw);
 initStream().catch(e=>console.warn('stream init failed', e));
+
+// ---- server-side GPU flat view (equirect2flat on the Mali GPU) ----
+// Independent of the browser 360 viewer above: this one asks the box to
+// reproject a real camera frame and returns a still image.  When it is off, or
+// when the GPU path is unavailable, nothing else on this page changes.
+let gfURL=null, gfBusy=false, gfTimer=null, gfOn=false;
+const gfImg=$('glflatimg');
+function gfSetStatus(t){ $('gfstat').textContent = t; }
+function gfShow(on){
+  gfOn = on;
+  gfImg.style.display = on ? 'block' : 'none';
+  for(const id of ['gfyawlab','gfpitchlab','gfstat'])
+    $(id).style.display = on ? (id==='gfstat' ? 'inline' : 'flex') : 'none';
+  if(!on){ if(gfURL){ URL.revokeObjectURL(gfURL); gfURL=null; } gfImg.removeAttribute('src'); }
+}
+async function gfLoad(){
+  if(!gfOn || gfBusy) return;
+  gfBusy = true;
+  const stage = $('stage');
+  const aw = stage.clientWidth||1280, ah = stage.clientHeight||720;
+  const w = Math.max(320, Math.min(1280, Math.round(aw/2)*2));
+  const h = Math.max(180, Math.round(w*ah/aw/2)*2);
+  // .png, not .jpg: the jpeg path has to spawn ffmpeg again (~1.2 s on this
+  // box) just to re-encode, while the tool writes the PNG itself for ~10 ms
+  const url = '/flat.png?yaw='+$('gfyaw').value+'&pitch='+$('gfpitch').value
+            + '&fov='+Math.round(fovT)+'&w='+w+'&h='+h+'&t='+Date.now();
+  gfSetStatus('rendering '+w+'x'+h+'\u2026');
+  const t0 = performance.now();
+  try{
+    const r = await fetch(url);
+    if(!r.ok) throw new Error((await r.text()).trim() || ('HTTP '+r.status));
+    const blob = await r.blob();
+    const nu = URL.createObjectURL(blob);
+    if(gfURL) URL.revokeObjectURL(gfURL);
+    gfURL = nu;
+    gfImg.src = nu;
+    gfImg.style.display = 'block';
+    gfSetStatus(Math.round(performance.now()-t0)+' ms');
+  }catch(e){
+    gfSetStatus('unavailable: '+e.message);
+    gfImg.style.display = 'none';
+  }finally{ gfBusy = false; }
+}
+function gfQueue(delay){ clearTimeout(gfTimer); gfTimer = setTimeout(gfLoad, delay===undefined?350:delay); }
+$('glflat').onchange = e => { gfShow(e.target.checked); if(e.target.checked) gfQueue(0); };
+$('gfyaw').oninput  = e => { $('gfyawl').innerHTML = e.target.value+'&deg;'; gfQueue(); };
+$('gfpitch').oninput = e => { $('gfpitchl').innerHTML = e.target.value+'&deg;'; gfQueue(); };
 </script>
 <script>
 fetch('/api/quality').then(r=>r.json()).then(q=>{
@@ -1326,6 +1602,52 @@ class Handler(BaseHTTPRequestHandler):
             if not jpg:
                 return self._send(503, "text/plain", b"no frame yet")
             return self._send(200, "image/jpeg", jpg)
+
+        if path == "/api/flat-status":
+            return self._send(200, "application/json",
+                              json.dumps(flat_status()).encode())
+
+        if path in ("/flat.jpg", "/flat.png", "/flat"):
+            # Server-side reprojection of the latest equirect frame on the GPU.
+            # Nothing here runs unless someone asks for it, and any failure is
+            # a plain 503 that leaves the rest of the page untouched.
+            cap.last_request = time.time()
+            qs = parse_qs(urlparse(self.path).query)
+
+            def qnum(key, default):
+                try:
+                    return float(qs.get(key, [default])[0])
+                except (TypeError, ValueError):
+                    return float(default)
+
+            yaw = ((qnum("yaw", 0.0) + 180.0) % 360.0) - 180.0
+            pitch = max(-89.0, min(89.0, qnum("pitch", 0.0)))
+            fov = max(20.0, min(150.0, qnum("fov", 90.0)))
+            w = max(160, min(1920, int(qnum("w", 1280))))
+            h = max(90, min(1080, int(qnum("h", 640))))
+            if w * h > 2500000:
+                h = max(90, 2500000 // w)
+            jpeg = path != "/flat.png"
+
+            if not FLAT_LOCK.acquire(timeout=25):
+                return self._send(503, "text/plain", b"flat view: busy")
+            try:
+                png, src = grab_equirect_png(cap)
+                body, ms = render_flat(png, yaw, pitch, fov, w, h, jpeg)
+            except FlatError as e:
+                _flat_status["t"] = 0.0     # make /api/flat-status re-probe
+                print("[flat] " + str(e), flush=True)
+                return self._send(503, "text/plain", str(e).encode())
+            except Exception as e:
+                print("[flat] unexpected %r" % (e,), flush=True)
+                return self._send(503, "text/plain",
+                                  ("flat view: " + str(e)).encode())
+            finally:
+                FLAT_LOCK.release()
+            print("[flat] %s %dx%d yaw=%.0f pitch=%.0f fov=%.0f from=%s %.0fms %dB"
+                  % (path, w, h, yaw, pitch, fov, src, ms, len(body)), flush=True)
+            return self._send(200, "image/jpeg" if jpeg else "image/png", body,
+                              {"X-Flat-Ms": "%.0f" % ms, "X-Flat-Source": src})
 
         if path == "/api/snapshot.jpg":
             cap.last_request = time.time()
