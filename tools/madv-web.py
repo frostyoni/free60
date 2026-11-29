@@ -275,16 +275,30 @@ class Capture:
         self.ff = None
         print("[capture] no mp4 viewers - ffmpeg stopped", flush=True)
 
+    # A camera that cannot be opened must not be claimed (and powered) forever:
+    # back off, then give up and let the service manager decide. Generic on purpose
+    # (no fleet-specific alerting in here - that belongs to the unit).
+    MAX_FAILURES = 30
+    BACKOFF_MAX = 60.0
+
     def _run(self):
+        failures = 0
         while self.running:
             try:
                 self._session()
+                failures = 0
             except (KeyboardInterrupt, SystemExit):
                 raise
-            except BaseException as e:      # anything at all: keep retrying
+            except BaseException as e:
+                failures += 1
                 self.error = f"{type(e).__name__}: {e}"
-                print(f"[capture] {self.error} -- retrying in 2s", flush=True)
-                time.sleep(2)
+                if failures >= self.MAX_FAILURES:
+                    raise SystemExit(
+                        f"[capture] {self.error} -- giving up after {failures} attempts")
+                delay = min(self.BACKOFF_MAX, 2 * (2 ** min(failures - 1, 5)))
+                print(f"[capture] {self.error} -- retry {failures}/{self.MAX_FAILURES} "
+                      f"in {delay:.0f}s", flush=True)
+                time.sleep(delay)
 
     def _session(self):
         dev = madv.UsbTransport()
