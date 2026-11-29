@@ -86,7 +86,6 @@ real, not guesses.
 
 ## House rules for this repo
 
-- Documentation is first person singular ("I"), not "we".
 - Anything measured goes into `STATE.md`; anything unproven is labelled
   unproven; anything found to be wrong stays visible as a correction.
 - `*.local.md` is gitignored and must never be committed — it carries fleet
