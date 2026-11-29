@@ -229,17 +229,18 @@ proxy — which matters, because a tailnet certificate would only help tailnet
 devices. Pass `--cert`/`--key` to use a real one instead.
 
 Drag to look around, scroll/pinch to zoom, double-click to reset. The "flat
+panorama" tab shows the raw 2:1 equirectangular frame.
 
 #### Flat view (server-side, on the GPU)
 
-The box can reproject a live frame itself, without a browser doing the maths —
-useful for snapshots, for headless use, and for checking what the camera sees
-from a script:
+The server can reproject a live frame itself, without a browser doing the
+maths — useful for snapshots, for headless use, and for checking what the
+camera sees from a script:
 
 | URL | Returns |
 |---|---|
 | `/flat.png` | perspective view as PNG, written by the tool (~10 ms on the box used here, preferred) |
-| `/flat.jpg` | same, re-encoded to JPEG with ffmpeg (~1.2 s more on this box) |
+| `/flat.jpg` | same, re-encoded to JPEG with ffmpeg (~1.2 s more on the box used here) |
 | `/api/flat-status` | JSON: tool path, whether EGL/GLES is usable, renderer, last error |
 
 All parameters are clamped server-side:
@@ -253,11 +254,11 @@ All parameters are clamped server-side:
 
 `yaw +90` looks at `u=0.75` of the source image, which makes the projection
 checkable numerically as well as by eye. Rendering happens **only when asked**
-(one at a time; a second caller gets `503 busy`), and decode + project + encode
-runs on the GPU through EGL — Mali on the TV box this was built against,
-but nothing in the path is board-specific. The camera's access units are decoded
-directly, so this works in `webcodecs` mode where `/frame.jpg` (which needs the
-MJPEG path) has nothing to offer.
+(one at a time; a second caller gets `503 busy`), and decoding, projection and
+encoding all run on the GPU through EGL — Mali on the TV box this was built
+against, but nothing in the path is board-specific. The camera's access units
+are decoded directly, so this works in `webcodecs` mode where `/frame.jpg`
+(which needs the MJPEG path) has nothing to offer.
 
 It needs `equirect2flat` installed (default `/usr/local/bin/equirect2flat`,
 override with `FLAT_TOOL`). Any Linux with EGL/GLES will do — a desktop or
@@ -274,7 +275,6 @@ was developed against, panfrost sometimes never binds at boot
 `sudo modprobe -r panfrost && sudo modprobe panfrost`, with `card1` and
 `renderD128` appearing as the proof — and do it at boot if your board shows the
 same deferred probe. On a PC, ignore this paragraph.
-panorama" tab shows the raw 2:1 equirectangular frame.
 
 It stops streaming when nobody is watching (`--idle-timeout`, default 60 s) and
 wakes on the next request — see the heat note below. The **Sleep camera**
