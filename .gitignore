@@ -1,2 +1,38 @@
+# python
+.venv/
+__pycache__/
+*.pyc
+
+# large / regenerable reverse-engineering scratch
+# jadx decompilation of the APK (86 MB, regenerable)
+src/
+# unpacked APK (70 MB)
+assets/work/
+# the original APK itself (38 MB) - kept outside git
+assets/*.apk*
+# local test captures and raw protocol reply dumps
+capture/
+dump/
+
+# editor/session cache
+.opencode/
+
+# media scratch
+*.h264
+*.ppm
+
+# internal notes: never published
+*.local.md
+
+# local hardware experiments - kept out until there is a result worth publishing
+esp32/
+.pio/
+
+# generated TLS material
+certs/
+
+# runtime state and local TLS certs (never commit)
 state/
+certs/
+# local safety copies of edited files
 tools/*.bak-*
