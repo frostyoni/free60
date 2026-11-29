@@ -319,6 +319,50 @@ It projects the equirectangular panorama to a flat 95-degree view with ffmpeg's
 `v360` filter, so Zoom and friends see a normal camera rather than a warped
 panorama. `--raw` leaves it unprojected.
 
+### Home Assistant and small clients
+
+The GPU flat view is the friendliest thing to point a small client at: it works
+in every mode (it decodes the camera's own access units), it returns one
+image, and there is no transcode to keep alive. It is **on demand and
+single-flight** though — a render costs roughly 1–7 s of GPU and a second
+caller gets `503 busy` — so poll it slower than it renders, and ask for a small
+frame rather than a full-size one.
+
+**Home Assistant, stills.** Settings → Devices & services → Add integration →
+"Generic camera", and use the flat view as the still image URL:
+
+```
+http://<host>:8901/flat.jpg?yaw=0&pitch=0&fov=90&w=640&h=360
+```
+
+**Home Assistant, live MJPEG.** This one needs `--mode mjpeg`, because the
+server then transcodes continuously — that is the hot option, see *Power and
+heat*. It is YAML-only:
+
+```yaml
+camera:
+  - platform: mjpeg
+    name: 360 camera (live)
+    mjpeg_url: http://<host>:8901/stream.mjpg
+```
+
+**Microcontrollers (ESP32 and friends).** Fetch a small flat frame on a timer,
+never faster than the render, and add `t=` if your client caches:
+
+```c
+char url[160];
+snprintf(url, sizeof url,
+         "http://%s:8901/flat.jpg?yaw=0&pitch=0&fov=90&w=320&h=180&t=%lu",
+         CAM_HOST, (unsigned long)time(NULL));
+```
+
+Anything that speaks H.264 wants `/live.mp4` (fragmented MP4, no transcode) —
+go2rtc, OBS, VLC. The other image endpoints (`/stream.mjpg`, `/frame.jpg`,
+`/thumb.jpg`, `/api/snapshot.jpg`) all depend on the MJPEG transcode, so in
+`auto`/`webcodecs` mode they answer `503` or `404` rather than quietly
+returning nothing. `GET /api/flat-status` is the cheap health check: it says
+whether EGL/GLES is usable and what the last error was.
+
 ### Tools
 
 | File | Purpose |
