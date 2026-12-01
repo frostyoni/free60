@@ -578,12 +578,14 @@ class Camera:
         return p[0] if p else None
 
     # ---- camera actions ----
-    def _act(self, sub, params=None, poll=None, tries=15):
+    def _act(self, sub, params=None, poll=None, tries=15, drain=None):
         p, _ = self._call(_cdb(OP_CMD, CAT_CAMERA, sub, params), rx_len=4096)
         st = p[0] if p else None
         if st != ST_OK or poll is None:
             return st
         for _ in range(tries):
+            if drain is not None:
+                drain()             # keep the live-view pipe drained meanwhile
             self.keepalive()
             q, _ = self._call(_cdb(OP_CMD, CAT_POLL, poll), rx_len=4096)
             s2 = q[0] if q else None
@@ -608,8 +610,8 @@ class Camera:
     def stop_recording(self):
         return self._act(0x04, poll=0x04)
 
-    def take_picture(self, orientation=0):
-        return self._act(0x05, {8: orientation}, poll=0x05)
+    def take_picture(self, orientation=0, drain=None):
+        return self._act(0x05, {8: orientation}, poll=0x05, drain=drain)
 
     def power_off(self):
         p, _ = self._call(_cdb(OP_CMD, CAT_CAMERA, 0xF0), rx_len=4096)
@@ -651,10 +653,12 @@ class Camera:
         return {"status": p[0], "last": p[1], "res": p[4],
                 "thermal": p[8], "data": data, "raw_len": len(p)}
 
-    def get_picture(self, stall_limit=64):
+    def get_picture(self, stall_limit=64, drain=None):
         out = bytearray()
         offset, stalls = 0, 0
         while stalls < stall_limit:
+            if drain is not None:
+                drain()             # the preview keeps running during a download
             self.keepalive()
             p, _ = self._call(
                 _cdb(OP_CMD, CAT_STREAM, 0x02, _u32le_params(8, offset)),

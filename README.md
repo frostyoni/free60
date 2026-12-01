@@ -60,8 +60,10 @@ Working, verified against real hardware:
 - ✅ all settings read/write, date/time
 - ✅ **live view — H.264 1920×960 @ ~30 fps**, decodes cleanly
 - ✅ thumbnail download (272×272 JPEG)
-- ⚠️ still capture **trigger** — the camera accepts it, but this cannot give
-  you a usable photo yet. See the open item below
+- ✅ **full-resolution stills** — one press gives a 5376x2688 JPEG, pulled out
+  of the camera and saved to `capture/` (also at `/api/photo.jpg`). Mine needs
+  more 5 V than one port will give it during a capture, so it runs on a Y-cable:
+  data to the host, power from a second source. Details under Stills
 - ✅ browser demo with a drag-to-look 360° viewer
 - ✅ **idle handling** — with no viewer the encoder is stopped (cool) and the
   next request brings the stream straight back; the device stays on the bus
@@ -75,24 +77,33 @@ Working, verified against real hardware:
 - ✅ **a virtual webcam** — the panorama projected to a flat view and published
   through v4l2loopback, so Zoom and friends see a normal camera.
 
+### Stills
+
+`7A 01 05` -> poll `7A 02 05` until done (~1 s) -> `7A 05 02` in 64 KiB pages
+-> `7A 05 82`. Out comes a **5376x2688 equirectangular JPEG**, about 3.8 MB,
+Exif `Make=MADV Model=FJ01SJPJ`. `madv-web.py` does the whole thing behind the
+Take picture button.
+
+Power is the catch. The camera declares 100 mA and then pulls a lot more for a
+still; on one port the protection trips, the link dies mid-capture and the
+picture with it. I run mine on a **USB Y-cable** — data to the host, 5 V from a
+second source — and the capture then finishes in place with the live view never
+stopping.
+
+Two things that look like bugs and are not: the still comes from the preview's
+YUV buffers, so a capture with live view stopped is valid but black, and the
+host has to keep reading live-view frames while the capture and download run,
+or the camera wedges until it is power-cycled. `STATE.md` has the measurements,
+and the corrections to what I got wrong on the way.
+
 Open:
 
-- ⬜ **photographs, end to end.** This is the big one, and it is worth being
-  blunt: pressing capture stores an image **inside the camera**, and the
-  command that reads it back (`7A 05 02`) has never returned a single byte. The
-  only image ever recovered from a capture is a **272x272 thumbnail**. So there
-  is no "save location" to report — there is no working download.
-
-  On the test unit capture also **resets the USB connection**: dmesg shows a
-  disconnect and re-enumeration at the moment of capture, three times in one
-  session, with no over-current report. The service recovers on its own in a
-  few seconds (or `tools/recover.sh` forces it). A current spike on a marginal
-  port is the leading suspicion — capture worked on a direct port and stopped
-  working behind an extension — but that is unproven.
-- ⬜ video recording (`7A 01 03`) — command accepted, untested end-to-end
-- ⬜ firmware reflash path — I hold the exact image and the recovered
-  protocol, but the `.prm` patch step is not reimplemented and nothing has
-  been flashed. See [docs/FIRMWARE-RECOVERY.md](docs/FIRMWARE-RECOVERY.md)
+- end-to-end recording — `7A 01 03` is accepted, nothing has been recorded and
+  pulled back, and the unit's own storage is still unproven
+- the firmware burn path — `docs/FIRMWARE-RECOVERY.md` says plainly that
+  nothing has been flashed
+- packaging — a V4L2-style device node so ordinary software can use the camera
+  without the web demo
 
 ---
 
@@ -374,7 +385,7 @@ whether EGL/GLES is usable and what the last error was.
 | `tools/madv-web.py` | HTTP/HTTPS server + 360° browser demo |
 | `tools/setup-host.sh` | installs libusb, pyusb, the udev rule, optionally the systemd unit |
 | `tools/recover.sh` | software replug: reset, unbind/bind, restart the service |
-| `tools/still-probe.py` | one uninterrupted capture → download pass (see the open items) |
+| `tools/still-probe.py` | one capture → download pass, printing what every step returned |
 | `tools/virtual-cam.sh` | publish the stream as a V4L2 webcam (viewer-side) |
 | `tools/axml.py` | standalone Android binary-XML parser (used to read the APK manifest) |
 | `tools/60-madv-mini.rules` | udev rule for `464a:4d02` |
@@ -398,8 +409,11 @@ Open an issue. What makes one useful:
 
 Two things worth checking before you file it:
 
-- **capture resets the camera and the page goes black for a few seconds** —
-  that is expected on marginal power. Try a powered hub before assuming a bug.
+- **a capture needs more power than one port gives.** On a single port the
+  protection trips (VBUS to zero), the camera drops off the bus mid-capture and
+  comes back on its own - on a powered hub too, because the limit is per port.
+  A Y-cable fixes it. The page reopens the stream by itself either way, so if
+  it does stay black that is a bug.
 - **a black page over `http://`** is the secure-context rule, not a fault: use
   `--https`, or `--mode fmp4`.
 

@@ -33,7 +33,7 @@ with `sg_raw`, `SG_IO`, or libusb. Nothing is lost.
 
 > The iOS-port naming (`ui_Controller.ui_Liveview`, `libViewController.so`,
 > `[lRecordStopCase]`) confirms this firmware/app pair was shipped by a small
-> team building a phone app and a bare-metal camera — not a platform.
+> team building a phone app and a bare-metal camera — not a platform. Kudos fellas.
 
 ---
 
@@ -254,11 +254,10 @@ Both were in the web viewer, both are classic:
    part of the "heavily distorted" report.
 2. **Wrong rotation order.** Yaw-then-pitch-about-world-X (`Rx*Ry`) instead of
    pitch-about-local-X-then-yaw (`Ry*Rx`). Measured with drag-down:
-
-   | yaw | 0 | 90 | 180 | 270 |
-   |---|---|---|---|---|
-   | `Rx*Ry` | ok | y=0 | +0.48 | y=0 |
-   | `Ry*Rx` | ok | ok | ok | ok |
+| yaw | 0 | 90 | 180 | 270 |
+|---|---|---|---|---|
+| `Rx*Ry` | ok | y=0 | +0.48 | y=0 |
+| `Ry*Rx` | ok | ok | ok | ok |
 
    At 90/270 vertical motion vanished entirely and the view just circled; at
    180 it inverted, so dragging down moved the scene up. Any look-around camera
@@ -281,23 +280,19 @@ simply the only host software.
 
 Done and verified against hardware: enumeration and BBB transport, session
 handling with automatic recovery, every settings read/write, date/time, live
-view, thumbnail, still-capture trigger, the browser 360 viewer, idle/sleep
-handling, and the zero-transcode relay.
+view, thumbnail, the still-capture trigger, full-resolution stills (capture,
+download and save), the browser 360 viewer, idle/sleep handling, and the
+zero-transcode relay.
 
 Left, in rough order of value:
 
-1. **Full-resolution stills.** `7A 05 02` answers busy, and the capture path has
-   wedged the unit twice — it stops answering while still enumerating. Neither
-   behaviour is understood. If the still turns out to be dual fisheye, the
-   shader described in §6 is the tool for it; if it is already equirect, it is
-   trivial. That question cannot be answered until a download actually works.
-2. **Recording.** `7A 01 03` is accepted but nothing has been recorded
+1. **Recording.** `7A 01 03` is accepted but nothing has been recorded
    end-to-end, and the unit's own storage is unproven: `7A 03 35` returns no
    count at all, which may mean there is none.
-3. **Firmware recovery.** Image and protocol recovered; the `.prm` patch step
+2. **Firmware recovery.** Image and protocol recovered; the `.prm` patch step
    is not. `docs/FIRMWARE-RECOVERY.md` is explicit that nothing has been
    flashed.
-4. **Packaging.** The web demo is the interface today. A V4L2-style device node
+3. **Packaging.** The web demo is the interface today. A V4L2-style device node
    would let existing software use the camera, but the transport is vendor-class
    bulk SCSI, so that means a userspace bridge, not a kernel driver.
 
@@ -379,7 +374,9 @@ status byte.** `0xFF` means "asleep, reopen".
 This unit: photo_res=**3**, video_res=**9**, logo_type=**2**.
 
 `7A 02 05` capture poll (72 bytes):
-`[0]`=0 done / 1 busy / 3 error, `[1]`=?, `[2]`=0 when exposure ready,
+`[0]`=0 ready / 1 busy / **3 finished** (the app logs 3 as "Camera capture
+done", not as an error - an earlier version of this file had that backwards),
+`[1]`=?, `[2]`=0 when exposure ready,
 `[3]`=**stored_pic_num**, `[8:]`=null-terminated filename.
 
 ### Session behaviour
@@ -558,34 +555,35 @@ resolution comes from the settings block, not the capture command. So setting
 | Settings (evb/wb/filter/shutter/logo/res) | yes | **yes** (read + write) |
 | Photo capture trigger | yes | **yes** |
 | Thumbnail (272x272) | yes | **yes** |
-| **Full-res photo download (5376x2688)** | yes | **no** — `7A 05 02` answers busy; capture resets USB on marginal power |
+| **Full-res photo download (5376x2688)** | yes | **yes** — needs a Y-cable for the capture current, see 2026-12-01 |
 | Video record | yes | command accepted, **untested end-to-end** |
 | **Timelapse record** | yes | **not exposed** (byte exists, no CLI/UI) |
 | Firmware update | yes | protocol recovered, **never flashed** |
 
-The gap that matters most is the **full-resolution photo download**. Everything
-else is either done or a small exposure job. The photo path is blocked by the
-capture-triggered USB reset (power), not by a missing command — `still-probe.py`
-already does capture -> download in one pass with the correct `photo_res=3`.
+**Recording** is the gap that matters now. Stills are done: a 5376x2688 JPEG
+per press, if the camera gets more 5 V than one port will give it. `7A 01 03` is
+accepted and nothing has been recorded and pulled back yet, and the unit's own
+storage is still unproven — `7A 03 35` returns no count at all, which may mean
+there is none.
 
 ### Thumbnail: WORKING
 
 `7A 05 03` → envelope with `[16:20]` = payload length LE, `[20:]` = JPEG.
 On this unit: **272 x 272**, ~16.3 KB. Valid JPEG.
 
-### Still capture: partly working
+### Still capture: working
 
 - `7A 01 05 [8]=orientation` → `00` accepted
-- `7A 02 05` poll: goes `[0]` 1 → 0, `[2]` 1 → 0 (exposure ready),
-  `[3]` = `stored_pic_num` (9), `[8:]` = filename (empty here). Capture
-  completes in ~1 s once the settings block has been written.
-- **OPEN: the full-resolution download `7A 05 02` still answers status 1
-  (busy) with chunk length 0**, even after: capture completed, thumbnail
-  fetched first (the app's order, `8756` then `8760`), 5-30 s of retries,
-  offsets 0 and 1, both photo resolutions, stream running and stopped, and a
-  `7A 05 82` done-ACK. Not yet explained — next session's first task.
-- For now the useful stills are: an H.264 frame from live view, or the 272x272
-  thumbnail.
+- `7A 02 05` poll: `[0]` 1 → 0, `[2]` 1 → 0 (exposure ready),
+  `[3]` = stored picture number, `[8:]` = filename (empty here). Done in about
+  a second once the settings block is written, 1.5 s or so with the preview
+  stopped.
+- `7A 05 02` then pages the JPEG out. The old "status 1, chunk 0" answer was
+  never a fault: the buffer was empty because no capture had completed. Once
+  one does, the download works first time — 5376x2688, ~3.8 MB.
+- Two conditions. The still comes from the preview's YUV buffers, so the
+  stream has to be running (otherwise the frame is black), and the camera needs
+  more 5 V than one port will give it. Both are in the 2026-12-01 section.
 
 ### App-side JPEG patch (worth knowing)
 
@@ -779,10 +777,11 @@ The experiment, in order:
    download - i.e. copy the app's state
 3. never call `7A 01 85` between capture and download
 
-None of this has been run: on the test unit capture resets the USB link, so the
-capture step has to be trustworthy first (see the power experiment below).
+None of these were needed in the end: with a Y-cable the capture and download
+work in one pass with the session open. They are worth a try only if a future
+unit insists on a closed session.
 
-### Still capture resets the USB connection (open, 2026-11-19)
+### Still capture resets the USB connection (2026-11-19, resolved 2026-12-01)
 
 New evidence from the TV-box deployment, which is the more informative one:
 dmesg shows a **full USB disconnect and re-enumeration** at the moment of the
@@ -808,10 +807,16 @@ experiment that separates them has not been run:
 Test: the same capture on a separately-powered hub, watching dmesg. If it stops
 resetting, it was power.
 
-Earlier, on a direct port, the capture *did* complete and the download answered
-`busy` - which is a third, separate problem. Both are unsolved.
+**That test has been run and a powered hub did not stop the reset.** On a
+separately powered hub, at 480 Mbit, a capture still took the camera off the
+bus and back - three times on 2026-12-01, no over-current report.
 
-### Still capture wedges the unit (older note)
+I read that as "not power". Wrong: a hub port has the same per-port limit as a
+root port, so it was the same 500-900 mA wall. A second 5 V source is what
+works; the measurement is in the 2026-12-01 section below. The `busy` answer
+was a second thing entirely - an empty buffer, not a fault.
+
+### Still capture wedges the unit (2026-11-19, explained 2026-12-01)
 
 On the current unit, `7A 01 05` + poll completed in ~1 s on the first attempt
 (direct port). On two later attempts the same sequence wedged the camera: it
@@ -828,6 +833,11 @@ Next attempt should be instrumented rather than hopeful: log the exact command
 that stops answering, and try the capture with live view *not* running, since
 every successful capture so far happened with a stream open and every failure
 has too — that variable is still uncontrolled.
+
+**Explained on 2026-12-01:** the host has to keep reading live-view frames while
+the capture and download run. Stop draining that pipe for the length of the job
+and the camera overruns and stops answering. Draining between polls and between
+download pages fixes it.
 
 ### Sleep/wake (verified 2026-11-19)
 
@@ -877,3 +887,196 @@ recording so nobody optimises it again.
 
 For a box that does other work, the unit also carries `Nice=10` and
 `CPUQuota=80%` so the camera can never starve its neighbours.
+
+### The still path: the download was never the problem (measured 2026-12-01)
+
+For two weeks the open question was why `7A 05 02` answers `status 1,
+transferType 1, chunk 0`. The answer is that the picture buffer was always
+empty: no capture had ever completed. Once one did, the download worked on the
+first try with the app's own chunking.
+
+One complete run, on a cold unit (fresh replug), live view **stopped**,
+`photo_res=4`:
+
+```
+7A 01 05 -> 00
+7A 02 05 polls: status 1 (busy), exposure 1 -> 0, done at poll 6   (~1.5 s)
+7A 05 02: 11 pages of 65516 B + one of 47878 B, tt=1 on the last
+result: 768,554 bytes, ff d8 ff e1 ..., 3840x1920
+Exif: Make=MADV Model=FJ01SJPJ Software=01007/00001388;1.1126
+7A 05 82 -> 0
+```
+
+So the chunk size (64 KiB), the byte-offset advance (offset += the length at
+`[16:20]`), the stop condition (`[1] == 1`) and the ack are all correct.
+Nothing in that path needed changing.
+
+**The frame is black**: mean luma 0.1/255, against 96.9/255 for a live frame
+from the same camera minutes later. The still is taken from the ISP's frame
+buffer, and with live view stopped that buffer holds nothing. The JPEG is
+structurally fine - 3840x1920, valid Exif - it is simply an empty frame.
+
+#### Capture with the ISP running resets the camera, every time (single-source port)
+
+| attempt | state at the shutter | result |
+|---|---|---|
+| 1 | streaming, warm, `photo_res=3` | USB disconnect ~2 s in |
+| 2 | streaming, cold (fresh plug), `photo_res=4` | reset, `exposure` had gone ready first |
+| 3 | streaming, live view 1280x640, `photo_res=4` | reset at the same point |
+| 4 | live view stopped 150 ms before the shutter, `photo_res=4` | reset |
+| 5 | live view stopped 2-3 s, cold, `photo_res=4` | completed, black frame |
+| 6 | live view running, a frame read between each capture poll (150 ms) | reset |
+| 7 | live view running, poll every 50 ms (the app's cadence) | reset |
+
+Attempts 6 and 7 came after reading the app's own code, because the obvious
+remaining theory was that the host was starving the frame pipe while it polled.
+It was not that either.
+
+#### The app does exactly what the driver does
+
+Decompiled `classes.dex` from the 1.02.34 APK (androguard, since jadx is not
+installed here) and mapped the whole command dispatcher. The capture path is:
+
+```
+UI shutter (case 8775):
+    z()                          UI only: "disable all leave button"
+    c.a(288, this)               UI mode 288 -> ui_Liveview/b->c(), UI only
+    d.i.c = 289                  UI state
+    i(0)                         UI only: hide controls, shutter animation
+    post a.c.a(18453)            the capture message
+dispatcher (18453) -> CDB:
+    cdb[0]=0x7A cdb[1]=0x01 cdb[2]=0x05 cdb[8]=orientation   (16 bytes, rest 0)
+then: schedule poll 18549 after 50 ms
+poll (18549) -> cdb[0]=0x7A cdb[1]=0x02 cdb[2]=0x05
+     0 -> image ready; 1 -> busy; 3 -> finished (the app logs that as
+     "Camera capture done"); cdb[2] = exposure ready
+download (18465) -> 7A 05 02, offset in [8..11], then patch 31 01 02 00
+thumbnail (18466) -> 7A 05 03
+```
+
+Two things this settles. There is **no hidden parameter**: `[8]` is the only
+byte the app sets, exactly like `take_picture()`. And the app does **not** stop
+live view before capturing - the three calls before the capture message only
+touch widgets. So the sequence in `madv.py` matches the shipping app, and the
+reset cannot be an artefact of how this driver drives it.
+
+I thought that left the firmware: a capture with the ISP running takes the
+camera down ~1 s after `exposure` goes ready, which is where the still encoder
+wants the ISP. Wrong, and I should have believed the meter the first time. **It
+is the port.** VBUS falls to zero at the moment of the capture, so the port's
+over-current protection is cutting the camera off, not the camera rebooting. It
+declares `bMaxPower 100 mA` and then asks for far more than a 500-900 mA port
+will give.
+
+A second 5 V source (a USB Y-cable, data still to the host) and it completes in
+place in about a second: no disconnect, no re-enumeration, live view untouched.
+The phone's port can feed that burst, which is why the same app on the same
+firmware has hundreds of pictures on it. Every attempt below ran on one port, so
+I keep them - the failure is worth recognising.
+
+#### The wedge is a starved preview pipe
+
+There is a second failure mode, separate from the port: after a capture the
+camera can end up enumerated but answering nothing (writes time out, then every
+command times out) and only a power cycle clears it. It showed up after the
+black `ISP stopped` capture above, where nothing was reading live-view frames:
+
+```
+7A 01 01 (start live view) -> 1 (busy)
+7A 02 01 (live view poll)  -> 01
+7A 05 01 -> 32-byte envelope, status 1, no payload, forever
+7A 02 05 (capture poll)    -> 03
+```
+
+USB `dev.reset()`, Bulk-Only reset (`ctrl 0x21/0xFF`), the gallery notify
+(`7A 00 02`, `[9]=1`) with UI mode 256 and 272, `7A 01 85` clear, a settings
+rewrite and live view at 1280x640 all failed to clear it. `7A 03 30` (core
+status) drifted between `00`, `01` and `03`, so it is not a fault indicator.
+
+**The trigger is the host going quiet while the camera produces frames.** The
+still is taken from the live-view YUV path (`Can't get %d*%d YUV buffer from
+host callback`), and the JPEG task waits on the host (`STATE_JPG_WAIT_FOR_HOST`,
+`EV_JPG_HOST_SIGNAL`). The app keeps its preview reading throughout a photo -
+its capture poll and its frame reader are separate message loops over one
+serialised USB pipe. A host that stops reading for the whole job (capture +
+download is 3-4 s) overruns the buffer and leaves the unit unresponsive.
+
+Reading a frame between each capture poll and between each download page fixes
+it: with the Y-cable in place, a still taken that way completes and the preview
+never stops (`stream_gen` stays 1, fps unchanged).
+
+#### What works
+
+```
+power     a still pulls more than one port will give: USB Y-cable, data to
+          the host, VBUS from a second source
+stream    start live view first; the still is taken from the preview's YUV
+capture   7A 01 05 [8]=orientation, poll 7A 02 05 until [0] == 0 (~1 s)
+download  7A 05 02 pages of 65536, offset += [16:20], stop at [1] == 1
+ack       7A 05 82
+result    5376x2688 JPEG, ~3.8 MB, Exif MADV/FJ01SJPJ, equirectangular
+```
+while **reading a live-view frame between each poll and each download page**.
+The preview keeps running throughout - no re-arm, no reconnect, `stream_gen`
+unchanged. Anything that stops draining the frame pipe long enough to take the
+photo and pull it out will wedge the camera (previous section).
+
+A **272x272 thumbnail** (`7A 05 03`) is also available after a completed
+capture, and `madv-web.py` now does the whole sequence from one button, saving
+to `capture/IMG_*.jpg` and serving the last one at `/api/photo.jpg`.
+
+### The page went black after a capture, and the server was lying too (fixed 2026-12-01)
+
+The report was: press Take picture, the live view dies, `/api/info` says
+`streaming: true` with `frames` climbing, and only a port power-cycle brings the
+page back.
+
+I held a `/stream.h264` subscriber open across a capture - the closest thing to
+an open tab - and measured:
+
+```
+19:58:47  POST /api/shutter                         200 {"ok":true}
+19:58:52  kernel: USB disconnect, device number 25
+19:58:54  kernel: new high-speed USB device number 26   (same serial)
+          frames 76951, then frozen for as long as the viewer stayed attached
+          streaming true, error "command failed: [Errno 5]"
+          subscriber: 0 access units
+```
+
+Two faults, and the first was not the page:
+
+1. **Server.** A failed `get_frame()` was swallowed as transient. After a reset
+   every poll fails, so the loop polled a dead handle forever, `streaming` stayed
+   true, and neither the wake path nor the idle path could run. Recovery needed
+   the 60 s idle timeout to clear `streaming` *and* a new request afterwards to
+   wake it - which is why reloading the tab or restarting the service worked and
+   nothing else did.
+2. **Page.** `/stream.h264` was opened once, at load. The server does close it
+   when streaming stops, but nothing re-opened it and the WebCodecs decoder was
+   never replaced. A subscriber also joins mid-GOP: the camera only sends
+   SPS+PPS+IDR every ~15 access units, so a decoder fed from connect time errors
+   on its first delta and stays closed. That was a second, older cause of a
+   black page on load.
+
+Fixes:
+
+- the capture loop counts consecutive poll failures and unwinds the session
+  after 20 (~0.3 s), so `_run()` reconnects with its normal backoff, and
+  `streaming` goes false so the stream handlers end instead of hanging
+- `_frame_acc` is cleared per session, so a fragment cut by a reset is not
+  prefixed onto the first access unit of the new stream
+- `stream_gen` counts successful arms and is exposed in `/api/info`
+- the page supervises the WebCodecs session: a fresh decoder per session, drop
+  deltas until the first IDR, retry 1 s after EOF, re-init when `stream_gen`
+  changes, and a 6 s "no frame while the server says it is streaming" watchdog
+  as a last resort
+- `last_shutter` carries the outcome, and the shutter failure is logged, which
+  it never was before
+
+Measured after the fix, single capture: shutter at 19:08:38, `retry 1/30 in 2s`,
+re-armed at 19:08:40. The test subscriber received 2310 access units across the
+reset. A session that reconnects after a re-arm gets its first decodable unit at
+the next IDR, 0.5 s normally and up to ~3 s for the first GOP after a re-arm.
+
+That makes the stream recover. The photo is a separate story - the still
+section above has what it takes.

@@ -77,9 +77,13 @@ class Capture:
         self._frame_acc = bytearray()   # multi-chunk frames are assembled here
         self._last_frame_t = 0.0
         self._frame_dt = 0.033      # EMA of the gap between frames
+        self._poll_errors = 0       # consecutive failed frame polls
+        self.stream_gen = 0         # bumped on every successful re-arm
         self.sleep_now = False
         self.latest_thumb = None
         self.last_shutter = None
+        self.last_photo = None      # the full still, as downloaded
+        self.photo_at = 0.0
         self.ff = None
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -290,6 +294,11 @@ class Capture:
             except (KeyboardInterrupt, SystemExit):
                 raise
             except BaseException as e:
+                # A stop can arrive mid-retry. Do not open the device again
+                # while the process is going away: the camera may already be
+                # unplugged, and libusb can segfault opening a vanished device.
+                if not self.running:
+                    break
                 failures += 1
                 self.error = f"{type(e).__name__}: {e}"
                 if failures >= self.MAX_FAILURES:
@@ -298,9 +307,13 @@ class Capture:
                 delay = min(self.BACKOFF_MAX, 2 * (2 ** min(failures - 1, 5)))
                 print(f"[capture] {self.error} -- retry {failures}/{self.MAX_FAILURES} "
                       f"in {delay:.0f}s", flush=True)
-                time.sleep(delay)
+                end = time.time() + delay
+                while self.running and time.time() < end:
+                    time.sleep(0.2)
 
     def _session(self):
+        if not self.running:
+            raise SystemExit
         dev = madv.UsbTransport()
         cam = madv.Camera(dev)
         cam.open_session()
@@ -330,6 +343,13 @@ class Capture:
         frames_at = 0
         self.last_request = time.time()
         self.streaming = True          # _session() already started the stream
+        # A capture resets the camera, and the reset can land between two
+        # chunks of one access unit. Carry that fragment into the new stream
+        # and the first frame after recovery decodes with the wrong bytes
+        # prefixed - so start clean on every session.
+        self._frame_acc = bytearray()
+        self._poll_errors = 0
+        self.stream_gen += 1
         try:
             while self.running:
                 if self.reconfig.is_set():
@@ -378,8 +398,21 @@ class Capture:
 
                 try:
                     fr = cam.get_frame()
+                    self._poll_errors = 0
                 except Exception:
-                    fr = None            # transient; keep going
+                    # One failed poll is noise. A whole run of them means the
+                    # device is gone, and swallowing them here is what made a
+                    # capture look like a page-only bug: the loop kept polling
+                    # a dead handle, self.streaming stayed True, so neither the
+                    # wake path nor the idle path could ever re-open it. Frames
+                    # froze, /api/info still said streaming, and only a restart
+                    # (or a request after the idle timeout) cleared it. Unwind
+                    # the session instead and let _run() reconnect.
+                    self._poll_errors += 1
+                    if self._poll_errors >= 20:      # ~0.3 s at a 16 ms poll
+                        self.streaming = False
+                        raise
+                    fr = None
                 if not (fr and fr["data"]):
                     # The camera answers "busy" most of the time. Polling flat
                     # out measured 368 calls/s for a 32 fps stream, at ~2.6 ms
@@ -452,9 +485,12 @@ class Capture:
             # `systemctl restart` into a trip to the desk to replug the camera.
             try:
                 cam.stop_liveview()
-            except Exception:
+            except BaseException:
                 pass
-            dev.close()
+            try:
+                dev.close()
+            except BaseException:
+                pass        # a device that vanished can take libusb with it
 
     # -- one camera at a time: actions are serviced between frames --
     def _command(self, cam):
@@ -465,16 +501,62 @@ class Capture:
             return False
         try:
             if job == "shutter":
-                st = cam.take_picture()          # sends + polls to completion
+                # The camera takes its still from the live-view YUV path and
+                # the app keeps its preview reading throughout. Stop reading
+                # for the length of the job and the picture buffer overruns -
+                # that is what left the unit unresponsive until a replug.
+                def drain():
+                    try:
+                        cam.get_frame()
+                    except Exception:
+                        pass
+                st = cam.take_picture(drain=drain)   # sends + polls to completion
                 thumb = cam.get_thumbnail()
                 if thumb:
                     with self.cond:
                         self.latest_thumb = thumb
                         self.cond.notify_all()
-                self.last_shutter = {"status": st, "at": time.time()}
-                cam.start_stream(res=VIDEO_RES, bitrate=VIDEO_BITRATE)          # re-arm the stream
+                # The still only exists in the camera until it is downloaded.
+                # This is the whole point of the button, so do it here, before
+                # anything can clear the buffer or re-arm the stream.
+                pic = cam.get_picture(drain=drain)
+                if not pic or pic[:2] != b"\xff\xd8":
+                    raise IOError("download returned no JPEG")
+                path = ""
+                try:
+                    os.makedirs("capture", exist_ok=True)
+                    path = time.strftime("capture/IMG_%Y%m%d_%H%M%S.jpg")
+                    with open(path, "wb") as f:
+                        f.write(pic)
+                except OSError as e:
+                    path = "not saved: %s" % e
+                self.last_photo = pic
+                self.photo_at = time.time()
+                self.last_shutter = {"ok": True, "status": st,
+                                     "bytes": len(pic), "path": path,
+                                     "at": self.photo_at}
+                print(f"[capture] picture: status={st} thumb={len(thumb or b'')}B "
+                      f"jpeg={len(pic)}B -> {path}", flush=True)
+                # The still flow normally returns to preview by itself. Only
+                # re-arm when it did not, and only after the download - a
+                # start_stream() would clear the picture buffer.
+                alive = False
+                for _ in range(20):
+                    fr = cam.get_frame()
+                    if fr and fr["data"]:
+                        alive = True
+                        break
+                    time.sleep(0.03)
+                if not alive:
+                    print("[capture] preview did not come back, re-arming",
+                          flush=True)
+                    cam.start_stream(res=VIDEO_RES, bitrate=VIDEO_BITRATE)
         except Exception as e:
             self.error = f"command failed: {e}"
+            if job == "shutter":
+                self.last_shutter = {"ok": False, "error": str(e),
+                                     "at": time.time()}
+            print(f"[capture] {job}: {self.error}", flush=True)
         return True
 
     def request(self, job):
@@ -843,7 +925,10 @@ PAGE = r"""<!doctype html>
     <option value='{"res":9,"bitrate":2}'>Low 1920x960 ~1.2M</option>
     <option value='{"res":10,"bitrate":8}'>Phone 1280x640</option>
   </select>
-  <button id="shutter" title="capture writes into the camera; full-resolution download is not implemented, so this cannot give you a usable photo yet">Take picture</button>
+  <button id="shutter" title="takes a full 5376x2688 still inside the camera and saves it server-side; needs the camera to be on a port that can feed its capture current (a USB Y-cable does it) or the link drops mid-capture">Take picture</button>
+  <a id="lastphoto" href="/api/photo.jpg" target="_blank" style="display:none;margin-right:6px" title="last picture">
+    <img id="lastthumb" alt="last picture" style="height:28px;vertical-align:middle;border:1px solid #444;border-radius:3px">
+  </a>
   <button id="snap">Save panorama</button>
   <button id="saveview">Save view</button>
   <button id="fs">Fullscreen</button>
@@ -878,14 +963,47 @@ $('tab_flat').onclick = () => { mode='flat'; $('tab_flat').classList.add('on'); 
   $('vid').style.opacity    = (srcMode==='fmp4')?'1':'0';
   if(srcMode==='webcodecs'){ flatwc.width=wcCanvas.width||1; flatwc.height=wcCanvas.height||1; } };
 
+let capturing = false;
 $('shutter').onclick = async () => {
   const b=$('shutter');
   if(b.disabled) return;
   b.disabled = true; b.textContent = 'Capturing...';
+  capturing = true;                       // no "reconnecting" banner while it works
+  // compare against the last shot the *server* knows about, not against our
+  // own clock - the page and the box do not share a clock
+  let prevAt = 0;
+  try{
+    const before = await (await fetch('/api/info')).json();
+    prevAt = (before.last_shutter && before.last_shutter.at) || 0;
+  }catch(e){}
   try { await fetch('/api/shutter', {method:'POST'}); } catch(e){}
-  // capture resets the camera on marginal power, so give it a cooldown rather
-  // than letting it be pressed repeatedly while the link is down
-  setTimeout(()=>{ b.textContent='Take picture'; b.disabled=false; }, 15000);
+  // The capture runs in the server's capture loop: shutter, poll to done, then
+  // the full JPEG is downloaded and saved. That takes a couple of seconds and
+  // the live view pauses meanwhile, so watch /api/info rather than guessing.
+  let done = null;
+  for(let i=0;i<50;i++){
+    await new Promise(r=>setTimeout(r,400));
+    try{
+      const j = await (await fetch('/api/info')).json();
+      if(j.last_shutter && j.last_shutter.at && j.last_shutter.at !== prevAt){
+        done = j.last_shutter; break;
+      }
+    }catch(e){}
+  }
+  capturing = false;
+  b.disabled = false; b.textContent = 'Take picture';
+  if(done && done.ok){
+    const a=$('lastphoto');
+    a.href = '/api/photo.jpg?t=' + Date.now();
+    $('lastthumb').src = a.href;
+    $('lastthumb').title = (done.bytes/1048576).toFixed(1) + ' MB - ' + (done.path||'');
+    a.style.display = 'inline-block';
+    console.log('[capture] ' + (done.bytes/1048576).toFixed(2) + ' MB -> ' + (done.path||''));
+  } else if(done){
+    b.textContent = 'Capture failed';
+    console.warn('[capture] failed: ' + (done.error||'unknown'));
+    setTimeout(()=>{ b.textContent = 'Take picture'; }, 4000);
+  }
 };
 $('snap').onclick = () => { window.location = '/api/snapshot.jpg?t=' + Date.now(); };
 // save the current rectilinear view, not the raw equirect - this is what people
@@ -940,9 +1058,8 @@ function setAsleep(v){
 async function goSleep(){
   setAsleep(true);
   $('flat').removeAttribute('src');          // drop the mjpeg connection
-  if(h264Abort){ h264Abort.abort(); h264Abort=null; }
-  if(fmp4Abort){ fmp4Abort.abort(); fmp4Abort=null; }
-  if(decoder){ try{ decoder.close(); }catch(e){} decoder=null; }
+  stopH264();
+  stopFmp4();
   try{ vid.pause(); vid.removeAttribute('src'); vid.load(); }catch(e){}
   try{ await fetch('/api/sleep', {method:'POST'}); }catch(e){}
 }
@@ -1074,15 +1191,45 @@ function statsTick(){
 }
 setInterval(statsTick, 700);
 
+let SEEN_GEN=null, lastReinit=0;
+function reinitStream(why){
+  const now = performance.now();
+  if(now - lastReinit < 5000) return;      // never thrash the camera
+  lastReinit = now;
+  console.warn('re-init stream: ' + why);
+  initStream().catch(e=>console.warn('stream re-init failed', e));
+}
+
 setInterval(() => {
-  const stale = (performance.now() - lastFrameAt) > 2500;
+  const gap = performance.now() - lastFrameAt;
   const b = $('banner');
+  if(capturing){ b.style.display = 'none'; return; }
+  const stale = gap > 2500;
   if(stale && !asleep){
     b.textContent = 'camera not sending frames — reconnecting…';
     b.style.display = 'block';
   } else {
     b.style.display = 'none';
   }
+  if(asleep) return;
+  if(srcMode === 'mjpeg') return;      // grab() already retries every frame
+  // The server counts the sessions it arms. A change means the camera was
+  // re-opened underneath this page - after a capture, or after it dropped on
+  // its own - so the decoder here is reading a stream that has been replaced.
+  const gen = LAST && LAST.stream_gen;
+  if(gen !== undefined){
+    if(SEEN_GEN === null) SEEN_GEN = gen;
+    else if(gen !== SEEN_GEN && LAST.streaming){
+      console.warn('camera re-armed (session ' + SEEN_GEN + ' -> ' + gen + ')');
+      SEEN_GEN = gen;
+      reinitStream('camera re-armed');
+      return;
+    }
+  }
+  // Last resort, for the case where the socket stayed open and bytes arrive
+  // but nothing reaches the canvas. The server has to believe it is streaming
+  // for this to fire, so a deliberately sleeping camera is left alone.
+  if(gap > 6000 && LAST && LAST.streaming) reinitStream('no frame for 6 s');
 }, 500);
 setInterval(poll,1000); poll();
 
@@ -1342,6 +1489,7 @@ async function initStream(){
   try{ j = await (await fetch('/api/info')).json(); }catch(e){}
   srcMode = j.mode || 'mjpeg';
   CODEC = j.codec || CODEC;
+  if(j.stream_gen !== undefined) SEEN_GEN = j.stream_gen;
   if(srcMode==='auto'){
     // webcodecs is cheapest but needs a secure context; MSE works anywhere.
     // The server runs both, and only starts ffmpeg when something asks for mp4.
@@ -1371,51 +1519,105 @@ async function initStream(){
     return;
   }
   if(!('VideoDecoder' in window)){ unsupported('this browser has no WebCodecs'); return; }
-  decoder=new VideoDecoder({
-    output: f => {
-      if(wcCanvas.width!==f.displayWidth){ wcCanvas.width=f.displayWidth; wcCanvas.height=f.displayHeight; }
-      wcCtx.drawImage(f,0,0);
-      ready=true;
-      noteFrame();
-      const tq = wcPending.get(f.timestamp);
-      if(tq !== undefined){ LAT = LAT*0.8 + (performance.now()-tq)*0.2; wcPending.delete(f.timestamp); }
-      if(mode==='flat'){ flatwc.width=wcCanvas.width; flatwc.height=wcCanvas.height;
-                         flatwcCtx.drawImage(wcCanvas,0,0); }
-      f.close();
-    },
-    error: e => console.error('VideoDecoder error', e)
-  });
-  decoder.configure({codec:CODEC, avc:{format:'annexb'}, optimizeForLatency:true});
-  pumpH264();
+  startH264().catch(e=>console.warn('h264 session failed', e));
 }
 
-async function pumpH264(){
-  if(h264Abort) h264Abort.abort();
-  h264Abort = new AbortController();
-  let res;
-  try{ res = await fetch('/stream.h264', {signal:h264Abort.signal}); }
-  catch(e){ return; }
-  const reader=res.body.getReader();
-  let buf=new Uint8Array(0), ts=0;
-  while(true){
-    let chunk;
-    try{ chunk = await reader.read(); }catch(e){ break; }
-    const {done,value} = chunk;
-    if(done) break;
-    const nb=new Uint8Array(buf.length+value.length); nb.set(buf); nb.set(value,buf.length); buf=nb;
-    while(buf.length>=4){
-      const len=new DataView(buf.buffer,buf.byteOffset).getUint32(0,true);
-      if(buf.length < 4+len) break;
-      const au=buf.slice(4,4+len);
-      buf=buf.slice(4+len);
-      const stamp = (ts += 33333);
-      wcPending.set(stamp, performance.now());
-      if(wcPending.size > 240) wcPending.clear();
-      try{
-        decoder.decode(new EncodedVideoChunk({
-          type: isKeyFrame(au)?'key':'delta', timestamp:stamp, data:au }));
-      }catch(e){ /* not configured yet - drop */ }
+let h264Gen = 0;
+function stopH264(){
+  h264Gen++;
+  if(h264Abort){ try{ h264Abort.abort(); }catch(e){} h264Abort = null; }
+  if(decoder){ try{ decoder.close(); }catch(e){} decoder = null; }
+}
+
+async function h264Session(myGen){
+  // One decoder and one HTTP stream, resolved when that stream ends. The
+  // server closes /stream.h264 when the camera stops streaming, and this
+  // camera does stop: a capture resets it, and it also drops on its own. This
+  // used to be a fetch opened once at page load, so the first reset left the
+  // page decoding a stream whose producer had gone, with nothing to notice.
+  return new Promise((resolve) => {
+    let dec = null;
+    const done = () => {
+      try{ dec.close(); }catch(e){}
+      if(decoder === dec) decoder = null;
+      resolve();
+    };
+    h264Abort = new AbortController();
+    const mine = h264Abort;
+    try{
+      dec = new VideoDecoder({
+        output: f => {
+          if(myGen !== h264Gen){ f.close(); return; }
+          if(wcCanvas.width!==f.displayWidth){ wcCanvas.width=f.displayWidth; wcCanvas.height=f.displayHeight; }
+          wcCtx.drawImage(f,0,0);
+          ready=true;
+          noteFrame();
+          const tq = wcPending.get(f.timestamp);
+          if(tq !== undefined){ LAT = LAT*0.8 + (performance.now()-tq)*0.2; wcPending.delete(f.timestamp); }
+          if(mode==='flat'){ flatwc.width=wcCanvas.width; flatwc.height=wcCanvas.height;
+                             flatwcCtx.drawImage(wcCanvas,0,0); }
+          f.close();
+        },
+        error: e => {
+          console.error('VideoDecoder error', e);
+          // A decoder that has errored stays closed, so feed it nothing more
+          // and let startH264() open a fresh one.
+          try{ mine.abort(); }catch(_){}
+        }
+      });
+      dec.configure({codec:CODEC, avc:{format:'annexb'}, optimizeForLatency:true});
+    }catch(e){
+      unsupported('this browser cannot decode ' + CODEC);
+      resolve();
+      return;
     }
+    decoder = dec;
+    wcPending.clear();
+    (async () => {
+      let buf=new Uint8Array(0), ts=0, started=false;
+      try{
+        const res = await fetch('/stream.h264', {signal:mine.signal});
+        const reader = res.body.getReader();
+        while(true){
+          const {done: d, value} = await reader.read();
+          if(d) break;
+          if(myGen !== h264Gen) break;
+          const nb=new Uint8Array(buf.length+value.length); nb.set(buf); nb.set(value,buf.length); buf=nb;
+          while(buf.length>=4){
+            const len=new DataView(buf.buffer,buf.byteOffset).getUint32(0,true);
+            if(buf.length < 4+len) break;
+            const au=buf.slice(4,4+len);
+            buf=buf.slice(4+len);
+            // A subscriber joins mid-GOP: the camera only sends SPS+PPS+IDR
+            // every ~15 access units. Feeding a delta to a fresh decoder
+            // errors it out, and nothing would ever start it again, so wait
+            // for the IDR instead.
+            const key = isKeyFrame(au);
+            if(!started && !key) continue;
+            started = true;
+            const stamp = (ts += 33333);
+            wcPending.set(stamp, performance.now());
+            if(wcPending.size > 240) wcPending.clear();
+            try{
+              dec.decode(new EncodedVideoChunk({
+                type: key?'key':'delta', timestamp:stamp, data:au }));
+            }catch(e){ /* not configured yet - drop */ }
+          }
+        }
+      }catch(e){ /* aborted */ }
+      done();
+    })();
+  });
+}
+
+async function startH264(){
+  // Only ever one chain of sessions; re-entering here must not stack readers.
+  stopH264();
+  const myGen = h264Gen;
+  while(!asleep && myGen === h264Gen){
+    await h264Session(myGen);
+    if(asleep || myGen !== h264Gen) break;
+    await new Promise(r => setTimeout(r, 1000));
   }
 }
 
@@ -1606,6 +1808,10 @@ class Handler(BaseHTTPRequestHandler):
                 "subscribers": len(cap.subs),
                 "codec": "avc1.640028",
                 "frames": cap.frames,
+                "stream_gen": cap.stream_gen,
+                "last_shutter": cap.last_shutter,
+                "photo_bytes": len(cap.last_photo or b""),
+                "photo_at": cap.photo_at or None,
                 "error": cap.error,
             }).encode()
             return self._send(200, "application/json", body)
@@ -1662,6 +1868,13 @@ class Handler(BaseHTTPRequestHandler):
                   % (path, w, h, yaw, pitch, fov, src, ms, len(body)), flush=True)
             return self._send(200, "image/jpeg" if jpeg else "image/png", body,
                               {"X-Flat-Ms": "%.0f" % ms, "X-Flat-Source": src})
+
+        if path == "/api/photo.jpg":
+            pic = cap.last_photo
+            if not pic:
+                return self._send(404, "text/plain", b"no photo yet")
+            return self._send(200, "image/jpeg", pic,
+                              {"Cache-Control": "no-store"})
 
         if path == "/api/snapshot.jpg":
             cap.last_request = time.time()

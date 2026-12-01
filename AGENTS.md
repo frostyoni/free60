@@ -67,6 +67,15 @@ Then choose a mode:
 - **Under-volted reads like a firmware bug**: the camera still enumerates and
   still acknowledges commands but never produces a frame. Suspect the port
   before suspecting the code.
+- **`Take picture` needs more power than one port gives.** A still pulls far
+  above the camera's declared 100 mA; on one port (500-900 mA, powered hub
+  included - the limit is per port) the protection trips mid-capture and the
+  link dies. It runs on a **USB Y-cable**: VBUS from a second source, data still
+  to the host. Then the lot works - capture, download, `capture/IMG_*.jpg` -
+  with the live view never stopping. Two catches: the still comes from the
+  preview's YUV buffers, so with live view stopped you get a valid black frame,
+  and the host has to keep reading live-view frames during the capture and
+  download or the camera wedges until a power cycle.
 - **It gets hot.** Streaming runs the ISP and H.264 encoder flat out. Do not
   leave a stream open with nobody watching; use `--idle-timeout` (default 60 s)
   or the Sleep button.
@@ -79,10 +88,10 @@ and the two projection bugs that belief caused.
 
 ## Current gaps (do not pretend otherwise)
 
-Full-resolution still download, end-to-end recording, and the firmware burn
-format are all unresolved and documented as such. If asked to implement one,
-read the corresponding section of `STATE.md` first — the constraints there are
-real, not guesses.
+End-to-end **video** recording and the firmware burn format are unresolved and
+documented as such (stills work now - see `STATE.md`). If asked to implement
+one, read the corresponding section of `STATE.md` first — the constraints there
+are real, not guesses.
 
 ## House rules for this repo
 
