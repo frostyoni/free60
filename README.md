@@ -22,6 +22,12 @@ written, buffered range, dropped frames.*
 the sparklines fall to nothing. This is what keeps the camera cool between
 viewers — it is still on the USB bus and wakes on the next request.*
 
+**Both shots predate a tidy-up of the interface.** The layout has moved since:
+the view controls (auto-rotate, fullscreen, reset view, invert Y) now sit in the
+header, the 360 / panorama tabs open the bottom row, and gain and gamma are new
+sliders beside the stream quality. Nothing was taken away — every control is
+still there, just rearranged and with shorter labels.
+
 ---
 
 ## What the device actually is
