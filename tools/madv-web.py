@@ -283,7 +283,7 @@ class Capture:
     # back off, then give up and let the service manager decide. Generic on purpose
     # (no fleet-specific alerting in here - that belongs to the unit).
     MAX_FAILURES = 30
-    BACKOFF_MAX = 60.0
+    BACKOFF_MAX = 15.0
 
     def _run(self):
         failures = 0
@@ -307,9 +307,16 @@ class Capture:
                 delay = min(self.BACKOFF_MAX, 2 * (2 ** min(failures - 1, 5)))
                 print(f"[capture] {self.error} -- retry {failures}/{self.MAX_FAILURES} "
                       f"in {delay:.0f}s", flush=True)
+                # Do not sit out the whole backoff if the camera was just
+                # missing and is now back: replugs are seconds, not a minute.
+                waited_for_device = "not found" in self.error.lower()
                 end = time.time() + delay
                 while self.running and time.time() < end:
-                    time.sleep(0.2)
+                    if waited_for_device and madv.device_present():
+                        print("[capture] camera is back on the bus, retrying",
+                              flush=True)
+                        break
+                    time.sleep(0.25)
 
     def _session(self):
         if not self.running:
@@ -551,6 +558,7 @@ class Capture:
                     print("[capture] preview did not come back, re-arming",
                           flush=True)
                     cam.start_stream(res=VIDEO_RES, bitrate=VIDEO_BITRATE)
+                self.error = None      # the job worked; do not keep reporting the last failure
         except Exception as e:
             self.error = f"command failed: {e}"
             if job == "shutter":
@@ -842,6 +850,11 @@ PAGE = r"""<!doctype html>
        font:13px/1.7 ui-monospace,monospace;cursor:pointer;z-index:5}
  #glflatimg{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;
             background:#000;display:none}
+ .bar .sep{flex:0 0 auto;width:1px;height:18px;background:#2b3746;margin:0 3px}
+ .bar .tone{display:flex;align-items:center;gap:8px}
+ .bar .tone label{display:flex;align-items:center;gap:5px;font:11px/1 ui-monospace,monospace;color:#9fb0c0}
+ .bar .tone input[type=range]{width:64px;vertical-align:middle}
+ .bar .mini{padding:3px 8px;font-size:13px;line-height:1}
  .bar{display:flex;gap:10px;align-items:center;padding:8px 14px;border-top:1px solid #1e2530;
        flex:0 0 auto;flex-wrap:wrap}
  label.s{display:flex;gap:6px;align-items:center;color:var(--dim);font-size:12px}
@@ -874,8 +887,10 @@ PAGE = r"""<!doctype html>
   <span class="pill">fps <b id="fps">-</b></span>
   <span class="pill" id="err" style="display:none"></span>
   <span class="spacer"></span>
-  <button id="tab_360" class="on">360 look-around</button>
-  <button id="tab_flat">flat panorama</button>
+  <button id="spin">Auto-rotate</button>
+  <button id="fs">Fullscreen</button>
+  <button id="reset">Reset view</button>
+  <button id="inv">Invert Y</button>
 </header>
 
 <div id="stage">
@@ -917,26 +932,36 @@ PAGE = r"""<!doctype html>
 </div>
 
 <div class="bar">
+  <button id="tab_360" class="on" title="look around the panorama">360</button>
+  <button id="tab_flat" title="the raw equirectangular frame, flat">Panorama</button>
+  <span class="sep"></span>
   <select id="quality" title="stream quality (the camera re-arms on change)"
-          onchange="fetch('/api/quality',{method:'POST',body:this.value})" style="margin-right:6px">
+          onchange="fetch('/api/quality',{method:'POST',body:this.value})">
     <option value='{"res":9,"bitrate":12}'>Best 1920x960 ~9M</option>
     <option value='{"res":9,"bitrate":8}' selected>High 1920x960 ~7M</option>
     <option value='{"res":9,"bitrate":4}'>Balanced 1920x960 ~2.7M</option>
     <option value='{"res":9,"bitrate":2}'>Low 1920x960 ~1.2M</option>
     <option value='{"res":10,"bitrate":8}'>Phone 1280x640</option>
   </select>
-  <button id="shutter" title="takes a full 5376x2688 still inside the camera and saves it server-side; needs the camera to be on a port that can feed its capture current (a USB Y-cable does it) or the link drops mid-capture">Take picture</button>
+  <span class="tone">
+    <label title="brightness: multiplied in the 360 shader, nothing is re-encoded">gain
+      <input id="gain" type="range" min="1" max="4" step="0.05">
+    </label>
+    <label title="gamma: above 1 lifts the shadows without blowing the highlights">&#947;
+      <input id="gamma" type="range" min="0.6" max="2" step="0.05">
+    </label>
+    <button id="tonereset" class="mini" title="back to the camera's own picture (gain 1, gamma 1)">&#8635;</button>
+  </span>
+  <span class="sep"></span>
+  <button id="shutter" title="takes a full 5376x2688 still inside the camera and saves it server-side; needs the camera to be on a port that can feed its capture current (a USB Y-cable does it) or the link drops mid-capture">Photo</button>
   <a id="lastphoto" href="/api/photo.jpg" target="_blank" style="display:none;margin-right:6px" title="last picture">
     <img id="lastthumb" alt="last picture" style="height:28px;vertical-align:middle;border:1px solid #444;border-radius:3px">
   </a>
-  <button id="snap">Save panorama</button>
-  <button id="saveview">Save view</button>
-  <button id="fs">Fullscreen</button>
-  <button id="sleep">Sleep camera</button>
+  <button id="snap" title="the camera's own equirectangular frame, 1920x960">Save pano</button>
+  <button id="saveview" title="what you are looking at, rectilinear">Save view</button>
+  <span class="sep"></span>
+  <button id="sleep" title="stop the encoder so it cools down">Sleep</button>
   <button id="statsBtn">Stats</button>
-  <button id="spin">Auto-rotate</button>
-  <button id="reset">Reset view</button>
-  <button id="inv">Invert Y</button>
   <label class="s" title="Flat view rendered on this box's Mali GPU: the camera frame is reprojected from equirectangular to a normal perspective view and returned as a still. Slower than the browser's 360 view (one still per change) but it shows exactly what a rectilinear crop of the equirect looks like."><input type="checkbox" id="glflat"> GPU flat</label>
   <label class="s" id="gfyawlab" style="display:none">yaw <input id="gfyaw" type="range" min="-180" max="180" value="0" step="1"><b id="gfyawl" style="display:inline-block;min-width:3.4em">0&deg;</b></label>
   <label class="s" id="gfpitchlab" style="display:none">pitch <input id="gfpitch" type="range" min="-89" max="89" value="0" step="1"><b id="gfpitchl" style="display:inline-block;min-width:3.4em">0&deg;</b></label>
@@ -964,6 +989,9 @@ $('tab_flat').onclick = () => { mode='flat'; $('tab_flat').classList.add('on'); 
   if(srcMode==='webcodecs'){ flatwc.width=wcCanvas.width||1; flatwc.height=wcCanvas.height||1; } };
 
 let capturing = false;
+// gain 1 and gamma 1 are the camera's own picture, untouched
+let gain = parseFloat(localStorage.getItem('madv.gain')  || '1') || 1;
+let gamma= parseFloat(localStorage.getItem('madv.gamma') || '1') || 1;
 $('shutter').onclick = async () => {
   const b=$('shutter');
   if(b.disabled) return;
@@ -1005,6 +1033,28 @@ $('shutter').onclick = async () => {
     setTimeout(()=>{ b.textContent = 'Take picture'; }, 4000);
   }
 };
+// optional picture controls: if any of this fails the viewer must still run
+try {
+$('gain').value = gain; $('gamma').value = gamma;
+const applyTone = () => {
+  // the mjpeg fallback draws an <img>, which the 360 shader never sees
+  const img = $('flat');
+  if(img) img.style.filter = 'brightness(' + gain + ')';
+  $('gain').title  = 'brightness x' + gain.toFixed(2);
+  $('gamma').title = 'gamma ' + gamma.toFixed(2);
+};
+$('gain').oninput  = () => { gain  = parseFloat($('gain').value);
+                             localStorage.setItem('madv.gain', gain); applyTone(); };
+$('gamma').oninput = () => { gamma = parseFloat($('gamma').value);
+                             localStorage.setItem('madv.gamma', gamma); applyTone(); };
+$('tonereset').onclick = () => {
+  gain = 1; gamma = 1;
+  $('gain').value = 1; $('gamma').value = 1;
+  localStorage.setItem('madv.gain', 1); localStorage.setItem('madv.gamma', 1);
+  applyTone();
+};
+applyTone();
+} catch(e){ console.warn('tone controls unavailable', e); }
 $('snap').onclick = () => { window.location = '/api/snapshot.jpg?t=' + Date.now(); };
 // save the current rectilinear view, not the raw equirect - this is what people
 // actually want to keep ("the thing I was looking at")
@@ -1244,6 +1294,7 @@ varying vec2 vuv;
 uniform sampler2D tex;
 uniform vec2 res;
 uniform float yaw, pitch, fovYv;
+uniform float gain, gamma;
 const float TAU = 6.28318530718;
 const float PI  = 3.14159265359;
 void main(){
@@ -1271,7 +1322,12 @@ void main(){
 
   float u = fract(atan(d2.x, d2.z)/TAU + 0.5);
   float v = 0.5 - asin(clamp(d2.y,-1.0,1.0))/PI;
-  gl_FragColor = vec4(texture2D(tex, vec2(u, v)).rgb, 1.0);
+  // Low light, without touching the camera or re-encoding anything: the box
+  // sends the camera's own H.264 straight through, so any tone work has to
+  // happen here, on the GPU, at display time.
+  vec3 c = texture2D(tex, vec2(u, v)).rgb;
+  c = pow(clamp(c, 0.0, 1.0) * gain, vec3(1.0 / gamma));
+  gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
 }`;
 
 function sh(t,src){ const s=gl.createShader(t); gl.shaderSource(s,src); gl.compileShader(s);
@@ -1301,6 +1357,7 @@ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,1,1,0,gl.RGB,gl.UNSIGNED_BYTE,new Uint8Arra
 
 const U=n=>gl.getUniformLocation(prog,n);
 const uYaw=U('yaw'), uPitch=U('pitch'), uFov=U('fovYv'), uRes=U('res');
+const uGain=U('gain'), uGamma=U('gamma');
 
 let yaw=Math.PI, pitch=0, fovT=75;
 const VSENS = 1.9;      // vertical drag boost: 1:1 is far too slow on a wide canvas
@@ -1666,6 +1723,8 @@ function draw(now){
   gl.uniform1f(uYaw,yaw);
   gl.uniform1f(uPitch,pitch);
   gl.uniform1f(uFov,fovT*Math.PI/180);
+  gl.uniform1f(uGain,gain);
+  gl.uniform1f(uGamma,gamma);
   gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
 }
 requestAnimationFrame(draw);

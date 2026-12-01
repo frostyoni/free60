@@ -70,6 +70,20 @@ KEEPALIVE_CDB = bytes([0x7A, 0x03, 0xFF])
 # =======================================================================
 # transport: raw libusb + hand-rolled Bulk-Only Transport
 # =======================================================================
+def device_present():
+    """Is a MADV camera on the bus? Reads sysfs, so it works when libusb is
+    confused and costs a couple of opens."""
+    import glob
+    for path in glob.glob("/sys/bus/usb/devices/*/idVendor"):
+        try:
+            with open(path) as f:
+                if f.read().strip().lower() == "464a":
+                    return True
+        except OSError:
+            pass
+    return False
+
+
 class UsbTransport:
     """Speaks BBB directly. Mirrors C0111b/C0110a byte for byte."""
 

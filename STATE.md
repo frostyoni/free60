@@ -1080,3 +1080,18 @@ the next IDR, 0.5 s normally and up to ~3 s for the first GOP after a re-arm.
 
 That makes the stream recover. The photo is a separate story - the still
 section above has what it takes.
+
+### Low light: the camera's knobs are dead, so the page does it (2026-12-01)
+
+`7A 04 07` (EV bias, 0..12) and `7A 04 09` (filter, 0..8) both write and read
+back - `0c` and `08` confirmed - and neither moves the picture: mean luma 61.1
+at EV 0 against 61.2 at EV 12, and 61.3 at every filter step. They are still
+settings or simply unused by the preview, so low light is handled in the
+browser instead: gain and gamma are uniforms in the viewer's fragment shader
+(`pow(clamp(c,0,1)*gain, 1/gamma)`), which costs the box nothing because it only
+relays the camera's own H.264. The MJPEG fallback draws an `<img>` the shader
+never sees, so it gets a CSS brightness filter.
+
+Both controls reset to 1/1 from the button next to them, and the values live in
+localStorage. "Save view" renders from that canvas, so the tone is baked into
+what it saves; `/api/snapshot.jpg` still hands back the raw camera frame.

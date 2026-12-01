@@ -64,6 +64,9 @@ Working, verified against real hardware:
   of the camera and saved to `capture/` (also at `/api/photo.jpg`). Mine needs
   more 5 V than one port will give it during a capture, so it runs on a Y-cable:
   data to the host, power from a second source. Details under Stills
+- ✅ **low-light tone** — gain and gamma in the 360 viewer's shader, with a
+  reset. Free: the box still only relays the camera's H.264. The camera's own
+  EV and filter settings store and do nothing to the preview
 - ✅ browser demo with a drag-to-look 360° viewer
 - ✅ **idle handling** — with no viewer the encoder is stopped (cool) and the
   next request brings the stream straight back; the device stays on the bus
